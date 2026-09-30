@@ -6,7 +6,7 @@ mkShell {
     gnumake
     # gnused # force Linux `sed` everywhere
     nixfmt
-    nodejs_22 # for Pulumi
+    nodejs_24 # for Pulumi
     pulumi
     pulumiPackages.pulumi-nodejs
     # saml2aws

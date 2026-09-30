@@ -6,6 +6,9 @@
         "prettier": "^2.8.3"
     },
     "dependencies": {
+        "@aws-sdk/client-ec2": "^3.0.0",
+        "@aws-sdk/client-ssm": "^3.0.0",
+        "@aws-sdk/credential-providers": "^3.0.0",
         "@pulumi/aws": "^5.0.0",
         "@pulumi/awsx": "^1.0.0",
         "@pulumi/pulumi": "^3.0.0",

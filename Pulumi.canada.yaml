@@ -1,6 +1,6 @@
 config:
   aws:profile: lionello
-  aws:region: ca-central-1
+  aws:region: ca-west-1
   mondoxs2:domain: "donat.io"
   mondoxs2:ifAddress: "192.168.9.1/24"
   mondoxs2:peers:

@@ -1,6 +1,7 @@
 import * as aws from "@pulumi/aws";
 import * as pulumi from "@pulumi/pulumi";
 import { sharedKey } from "curve25519-js";
+import { WireguardReady } from "./wireguardReady";
 import assert = require("assert");
 
 interface Peer {
@@ -41,6 +42,10 @@ export const publicKey = pulumi.unsecret(
   privateKey.apply((sk) => curve25519PubFromPriv(sk!)),
 );
 
+// Set `amiId` to pin the image; otherwise the lookup below floats to whatever Amazon
+// published most recently, which silently replaces the instance on every `up`.
+const amiId = config.get("amiId");
+
 // Find the latest Amazon Linux 2 AMI for x64, EBS-backed instances.
 const ami = aws.ec2.getAmiOutput({
   filters: [
@@ -69,7 +74,7 @@ const ami = aws.ec2.getAmiOutput({
   owners: ["amazon"],
 });
 
-export const imageId = ami.id;
+export const imageId = amiId ? pulumi.output(amiId) : ami.id;
 
 const sg = new aws.ec2.SecurityGroup("secgroup", {
   ingress: [
@@ -136,6 +141,11 @@ const secretVersion = new aws.secretsmanager.SecretVersion(
 
 export const secretId = pkSecret.name;
 
+// wireguard-tools for el7, from the EPEL archive (EPEL 7 went EOL 2024-06-30).
+// TODO: mirror this RPM to S3, or move to an AMI with WireGuard pre-installed.
+const WIREGUARD_TOOLS_RPM =
+  "https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/w/wireguard-tools-1.0.20210914-1.el7.x86_64.rpm";
+
 // Cloud-init script
 // NOTE: this only runs once during first boot
 // TODO: create AMI with WireGuard pre-installed to speed up boot time
@@ -159,8 +169,11 @@ write_files:
 
 runcmd:
   # WireGuard is built into the amzn2 kernel-5.10 AMI; only the userspace tools are needed.
-  - amazon-linux-extras install -y epel
-  - yum install -y wireguard-tools
+  # Don't go through amazon-linux-extras/EPEL: EPEL 7 is EOL, its metalink now returns only
+  # overseas archive mirrors, and fetching that metadata on a nano hangs for many minutes
+  # (and its leftover yum holds /var/run/yum.pid, blocking the next install). The RPM below
+  # only needs bash/libc/systemd, all present in the AMI, so install it directly.
+  - yum install -y ${WIREGUARD_TOOLS_RPM}
   - export PK=$(aws secretsmanager get-secret-value --region ${region} --secret-id ${
   pkSecret.id
 } --query SecretString --output text || wg genkey)
@@ -168,12 +181,14 @@ runcmd:
   - sed -i "s:REPLACEME:$PK:g" /etc/wireguard/wg0.conf
   - echo "net.ipv4.ip_forward = 1" >> /etc/sysctl.conf
   - sysctl -p
-  - systemctl enable wg-quick@wg0
-  - wg-quick up wg0
+  - systemctl enable --now wg-quick@wg0
 `;
 
 // Create a role that can be assumed by EC2 instances TODO: make this optional
 const instanceRole = new aws.iam.Role("instance-role", {
+  // The ssm-agent is preinstalled in the amzn2 AMI but can't register without this,
+  // so Session Manager works out of the box (no SSH ingress needed to debug boot).
+  managedPolicyArns: [aws.iam.ManagedPolicy.AmazonSSMManagedInstanceCore],
   assumeRolePolicy: {
     Version: "2012-10-17",
     Statement: [
@@ -249,6 +264,21 @@ export const spotUrn = spotInstance.urn;
 export const endpoint = pulumi.interpolate`${fqdn || publicIp}:${wgPort}`;
 export const sshUser = pulumi.interpolate`ec2-user@${fqdn || publicIp}`;
 
+// Blocks `pulumi up` until the instance is running and wg-quick@wg0 is confirmed active,
+// so a successful deploy actually means "ready for clients", not just "spot request fulfilled".
+const wireguardReady = new WireguardReady(
+  "wireguard-ready",
+  {
+    instanceId: spotInstance.spotInstanceId,
+    region,
+    profile: aws.config.profile,
+  },
+  { dependsOn: [spotInstance] },
+);
+
+export const ready = wireguardReady.ready;
+export const readyAt = wireguardReady.readyAt;
+
 if (fqdn) {
   const route53ZoneId =
     config.get("route53ZoneId") ||
@@ -257,13 +287,17 @@ if (fqdn) {
       privateZone: false,
     }).id;
 
-  const record = new aws.route53.Record("record", {
-    name: fqdn,
-    type: "CNAME",
-    ttl: 60,
-    zoneId: route53ZoneId,
-    records: [spotInstance.publicDns],
-  });
+  const record = new aws.route53.Record(
+    "record",
+    {
+      name: fqdn,
+      type: "CNAME",
+      ttl: 60,
+      zoneId: route53ZoneId,
+      records: [spotInstance.publicDns],
+    },
+    // { dependsOn: [wireguardReady] },
+  );
 }
 
 export const tunnelConfigs = peers.map(
