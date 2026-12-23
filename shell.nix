@@ -7,6 +7,7 @@ mkShell {
     # gnused # force Linux `sed` everywhere
     nixfmt
     nodejs_24 # for Pulumi
+    python3
     pulumi
     pulumiPackages.pulumi-nodejs
     # saml2aws

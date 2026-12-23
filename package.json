@@ -2,15 +2,15 @@
     "name": "mondoxs2",
     "main": "index.ts",
     "devDependencies": {
-        "@types/node": "^16",
-        "prettier": "^2.8.3"
+        "@types/node": "^24.19.5",
+        "prettier": "^2.8.3",
+        "typescript": "^5.9.3"
     },
     "dependencies": {
         "@aws-sdk/client-ec2": "^3.0.0",
         "@aws-sdk/client-ssm": "^3.0.0",
         "@aws-sdk/credential-providers": "^3.0.0",
-        "@pulumi/aws": "^5.0.0",
-        "@pulumi/awsx": "^1.0.0",
+        "@pulumi/aws": "^6.83.4",
         "@pulumi/pulumi": "^3.0.0",
         "curve25519-js": "^0.0.4"
     }
