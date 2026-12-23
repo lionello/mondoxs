@@ -3,26 +3,19 @@ import * as pulumi from "@pulumi/pulumi";
 import { sharedKey } from "curve25519-js";
 import { WireguardReady } from "./wireguardReady";
 import assert = require("assert");
-
-interface Peer {
-  publicKey: string;
-  allowedIPs: string; // TODO: make this an array
-  presharedKey?: string;
-}
+import { readFileSync } from "fs";
+import { join } from "path";
 
 const config = new pulumi.Config();
 export const region = aws.config.region;
 assert(region);
 export const wgPort = config.getNumber("wgPort") || 53; // TODO: randomize
-export const sshCidrs = config.getObject<string[]>("sshCidrs");
-export const sshPort = config.getNumber("sshPort") || 22;
 
 const ifAddress = config.require("ifAddress");
 const privateKey = config.requireSecret("privateKey");
-const peers = config.requireObject<Peer[]>("peers");
-assert(peers.length > 0, "At least one peer is required");
 const STACK = pulumi.getStack();
 const domain = config.get("domain");
+export const peerPath = `/mondoxs2/${STACK}/peers`;
 
 export const fqdn = domain ? `${STACK}.${domain}` : undefined;
 
@@ -35,23 +28,23 @@ function curve25519PubFromPriv(privBase64: string): string {
 
 assert.equal(
   curve25519PubFromPriv("SH8Xsdfjql5wWIvne6jyzFb3vAS6045GI6U4mhaYjWI="),
-  "RJPdAPUoLN/56U7UrjjlMuxhEIZQBvH51DuNJwM+wXg=",
+  "RJPdAPUoLN/56U7UrjjlMuxhEIZQBvH51DuNJwM+wXg="
 );
 
 export const publicKey = pulumi.unsecret(
-  privateKey.apply((sk) => curve25519PubFromPriv(sk!)),
+  privateKey.apply((sk) => curve25519PubFromPriv(sk!))
 );
 
-// Set `amiId` to pin the image; otherwise the lookup below floats to whatever Amazon
-// published most recently, which silently replaces the instance on every `up`.
+// Pin an AMI explicitly to rotate the instance to a particular image. Unpinned
+// instances use the latest AL2023 image at creation and keep it until replaced.
 const amiId = config.get("amiId");
 
-// Find the latest Amazon Linux 2 AMI for x64, EBS-backed instances.
+// Find the latest standard Amazon Linux 2023 AMI for x64, EBS-backed instances.
 const ami = aws.ec2.getAmiOutput({
   filters: [
     {
       name: "name",
-      values: ["amzn2-ami-kernel-5.10*"],
+      values: ["al2023-ami-2023.*-kernel-*-x86_64"],
     },
     {
       name: "owner-alias",
@@ -74,7 +67,7 @@ const ami = aws.ec2.getAmiOutput({
   owners: ["amazon"],
 });
 
-export const imageId = amiId ? pulumi.output(amiId) : ami.id;
+const desiredImageId = amiId ? pulumi.output(amiId) : ami.id;
 
 const sg = new aws.ec2.SecurityGroup("secgroup", {
   ingress: [
@@ -87,43 +80,18 @@ const sg = new aws.ec2.SecurityGroup("secgroup", {
     // By default, security groups do not allow any inbound ICMP traffic.
     // If you don't explicitly configure an ICMP inbound rule for your security group, PMTUD is blocked.
     // https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/network_mtu.html
-    // Allow ICMP Path MTU Discovery (RFC 1213) FIXME: narrow this down
+    // Allow IPv4 ICMP fragmentation needed (Path MTU Discovery)
     {
       protocol: "icmp",
-      fromPort: -1,
-      toPort: -1,
+      fromPort: 3,
+      toPort: 4,
       cidrBlocks: ["0.0.0.0/0"],
     },
-    ...(sshCidrs?.length
-      ? [
-          {
-            protocol: "tcp",
-            fromPort: sshPort,
-            toPort: sshPort,
-            cidrBlocks: sshCidrs,
-          },
-        ]
-      : []),
   ],
   egress: [
     { protocol: "-1", fromPort: 0, toPort: 0, cidrBlocks: ["0.0.0.0/0"] },
   ],
 });
-
-// TODO: make this optional
-const keyPair = new aws.ec2.KeyPair("keyPair", {
-  publicKey: config.require("sshPublicKey"),
-});
-
-function peerConfig(peer: Peer): string {
-  assert(peer.publicKey, "Peer must have a public key");
-  assert(peer.allowedIPs, "Peer must have allowed IPs");
-  return `[Peer]
-PublicKey = ${peer.publicKey}
-AllowedIPs = ${peer.allowedIPs}
-${peer.presharedKey ? `PresharedKey = ${peer.presharedKey}` : ""}
-`;
-}
 
 // Write private key to AWS secrets manager TODO: make this optional
 const pkSecret = new aws.secretsmanager.Secret("privateKey", {});
@@ -136,7 +104,7 @@ const secretVersion = new aws.secretsmanager.SecretVersion(
   {
     parent: pkSecret,
     aliases: [{ parent: pulumi.rootStackResource }],
-  },
+  }
 );
 
 export const secretId = pkSecret.name;
@@ -146,47 +114,95 @@ export const secretId = pkSecret.name;
 const WIREGUARD_TOOLS_RPM =
   "https://archives.fedoraproject.org/pub/archive/epel/7/x86_64/Packages/w/wireguard-tools-1.0.20210914-1.el7.x86_64.rpm";
 
-// Cloud-init script
-// NOTE: this only runs once during first boot
-// TODO: create AMI with WireGuard pre-installed to speed up boot time
+// Only static infrastructure settings appear in cloud-init. Peer changes are
+// fetched from Parameter Store by a timer or an immediate SSM Run Command.
+const indent = (value: string) =>
+  value
+    .trimEnd()
+    .split("\n")
+    .map((line) => `      ${line}`)
+    .join("\n");
+const syncScript = indent(
+  readFileSync(join(__dirname, "sync-peers.py"), "utf8")
+);
+const settings = pulumi.jsonStringify({
+  region,
+  address: ifAddress,
+  port: wgPort,
+  // The marker is created externally by clients.js init. Refuse to launch
+  // against a missing or partially migrated peer store.
+  peerPath: aws.ssm
+    .getParameterOutput({
+      name: `${peerPath}-initialized`,
+      withDecryption: false,
+    })
+    .name.apply(() => peerPath),
+  secretId: pkSecret.id,
+});
 const userData = pulumi.interpolate`#cloud-config
-package_update: false # Update apt or yum database on first boot (default: false)
-package_upgrade: false # Upgrade existing packages on first boot (default: false)
-repo_upgrade: none # Don't upgrade the instance on first boot (default: security)
-
+package_update: false
+package_upgrade: false
+repo_upgrade: none
 write_files:
-  - path: /etc/wireguard/wg0.conf
+  - path: /etc/wireguard/mondoxs.json
     permissions: "0600"
-    owner: root
     content: |
-      [Interface]
-      ListenPort = ${wgPort}
-      PrivateKey = REPLACEME
-      Address = ${ifAddress}
-      PostUp = iptables -A FORWARD -i eth0 -o %i -m state --state RELATED,ESTABLISHED -j ACCEPT ; iptables -A FORWARD -i %i -o eth0 -j ACCEPT ; iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE
-      PostDown = iptables -D FORWARD -i eth0 -o %i -m state --state RELATED,ESTABLISHED -j ACCEPT ; iptables -D FORWARD -i %i -o eth0 -j ACCEPT ; iptables -t nat -D POSTROUTING -o eth0 -j MASQUERADE
-      ${peers.flatMap((peer) => peerConfig(peer).split("\n")).join("\n      ")}
-
+      ${settings}
+  - path: /usr/local/sbin/mondoxs-sync
+    permissions: "0700"
+    content: |
+${syncScript}
+  - path: /etc/systemd/system/mondoxs-sync.service
+    content: |
+      [Unit]
+      Description=Synchronize WireGuard peers from SSM
+      Wants=network-online.target
+      After=network-online.target
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/mondoxs-sync
+  - path: /etc/systemd/system/mondoxs-sync.timer
+    content: |
+      [Unit]
+      Description=Refresh WireGuard peers
+      [Timer]
+      OnBootSec=30s
+      OnUnitActiveSec=60s
+      [Install]
+      WantedBy=timers.target
 runcmd:
-  # WireGuard is built into the amzn2 kernel-5.10 AMI; only the userspace tools are needed.
-  # Don't go through amazon-linux-extras/EPEL: EPEL 7 is EOL, its metalink now returns only
-  # overseas archive mirrors, and fetching that metadata on a nano hangs for many minutes
-  # (and its leftover yum holds /var/run/yum.pid, blocking the next install). The RPM below
-  # only needs bash/libc/systemd, all present in the AMI, so install it directly.
-  - yum install -y ${WIREGUARD_TOOLS_RPM}
-  - export PK=$(aws secretsmanager get-secret-value --region ${region} --secret-id ${
-  pkSecret.id
-} --query SecretString --output text || wg genkey)
-  - echo $PK | wg pubkey > /publickey
-  - sed -i "s:REPLACEME:$PK:g" /etc/wireguard/wg0.conf
-  - echo "net.ipv4.ip_forward = 1" >> /etc/sysctl.conf
-  - sysctl -p
-  - systemctl enable --now wg-quick@wg0
+  - |
+    set -eu
+    . /etc/os-release
+    if [ "$VERSION_ID" = "2" ]; then
+      yum install -y python3 ${WIREGUARD_TOOLS_RPM}
+    else
+      dnf install -y python3 wireguard-tools iptables-nft
+    fi
+    # Permit WireGuard to bind UDP 53 even on images with a DNS stub enabled.
+    if [ "${wgPort}" = "53" ] && systemctl is-active --quiet systemd-resolved; then
+      mkdir -p /etc/systemd/resolved.conf.d
+      printf '[Resolve]\\nDNSStubListener=no\\n' > /etc/systemd/resolved.conf.d/99-mondoxs.conf
+      ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
+      systemctl restart systemd-resolved
+    fi
+  - echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/90-wireguard.conf
+  - sysctl --system
+  - systemctl daemon-reload
+  - systemctl enable --now mondoxs-sync.timer
+  - systemctl start mondoxs-sync.service
 `;
 
 // Create a role that can be assumed by EC2 instances TODO: make this optional
+const accountId = aws.getCallerIdentityOutput().accountId;
+const partition = aws.getPartitionOutput().partition;
+const peerStoreArns = [
+  pulumi.interpolate`arn:${partition}:ssm:${region}:${accountId}:parameter${peerPath}`,
+  pulumi.interpolate`arn:${partition}:ssm:${region}:${accountId}:parameter${peerPath}/*`,
+  pulumi.interpolate`arn:${partition}:ssm:${region}:${accountId}:parameter${peerPath}-initialized`,
+];
 const instanceRole = new aws.iam.Role("instance-role", {
-  // The ssm-agent is preinstalled in the amzn2 AMI but can't register without this,
+  // The ssm-agent is preinstalled in the Amazon Linux AMI but can't register without this,
   // so Session Manager works out of the box (no SSH ingress needed to debug boot).
   managedPolicyArns: [aws.iam.ManagedPolicy.AmazonSSMManagedInstanceCore],
   assumeRolePolicy: {
@@ -215,20 +231,31 @@ const instanceRole = new aws.iam.Role("instance-role", {
         ],
       }),
     },
-    // TODO: update a Route53 record on boot
-    // {
-    //   name: "UpdateRoute53",
-    //   policy: pulumi.jsonStringify({
-    //     Version: "2012-10-17",
-    //     Statement: [
-    //       {
-    //         Effect: "Allow",
-    //         Action: "route53:ChangeResourceRecordSets",
-    //         Resource: config.require("route53ZoneArn"),
-    //       },
-    //     ],
-    //   }),
-    // }
+    {
+      name: "PeerStoreReadAccess",
+      policy: pulumi.jsonStringify({
+        Version: "2012-10-17",
+        Statement: [
+          {
+            Effect: "Allow",
+            Action: ["ssm:GetParameter", "ssm:GetParametersByPath"],
+            Resource: peerStoreArns,
+          },
+          // AmazonSSMManagedInstanceCore grants unscoped GetParameter(s).
+          // Limit parameter reads to this gateway's own configuration.
+          {
+            Effect: "Deny",
+            Action: [
+              "ssm:GetParameter",
+              "ssm:GetParameters",
+              "ssm:GetParametersByPath",
+              "ssm:GetParameterHistory",
+            ],
+            NotResource: peerStoreArns,
+          },
+        ],
+      }),
+    },
   ],
 });
 
@@ -236,44 +263,42 @@ const instance_profile = new aws.iam.InstanceProfile("instance_profile", {
   role: instanceRole.name,
 });
 
-const DURATION_MIN = 2 * 60; // 2 hours
-
-const spotInstance = new aws.ec2.SpotInstanceRequest(
-  "spotInstance",
+const instance = new aws.ec2.Instance(
+  "wireguard-instance",
   {
-    ami: imageId,
-    // blockDurationMinutes: DURATION_MIN, // NOT supported
+    ami: desiredImageId,
     iamInstanceProfile: instance_profile.name,
     instanceInitiatedShutdownBehavior: "terminate",
-    instanceType: "t3.nano", // TODO: use Spot Fleet to get the cheapest instance type
-    keyName: keyPair.keyName,
-    spotType: "one-time",
+    instanceType: "t3.nano",
+    instanceMarketOptions: { marketType: "spot" },
+    metadataOptions: { httpTokens: "required" },
     userData,
     userDataReplaceOnChange: true,
-    validUntil: new Date(Date.now() + DURATION_MIN * 60 * 1000).toISOString(),
     vpcSecurityGroupIds: [sg.id],
-    waitForFulfillment: true,
+    tags: { Name: `mondoxs-${STACK}`, Project: "mondoxs2", Stack: STACK },
   },
   {
-    ignoreChanges: ["validUntil"],
-  },
+    dependsOn: [secretVersion],
+    // Don't replace a healthy instance just because Amazon published a newer AMI.
+    ignoreChanges: amiId ? [] : ["ami"],
+  }
 );
 
-export const publicIp = spotInstance.publicIp;
-export const spotUrn = spotInstance.urn;
+export const imageId = instance.ami;
+export const instanceId = instance.id;
+export const publicIp = instance.publicIp;
 export const endpoint = pulumi.interpolate`${fqdn || publicIp}:${wgPort}`;
-export const sshUser = pulumi.interpolate`ec2-user@${fqdn || publicIp}`;
 
 // Blocks `pulumi up` until the instance is running and wg-quick@wg0 is confirmed active,
 // so a successful deploy actually means "ready for clients", not just "spot request fulfilled".
 const wireguardReady = new WireguardReady(
   "wireguard-ready",
   {
-    instanceId: spotInstance.spotInstanceId,
+    instanceId: instance.id,
     region,
     profile: aws.config.profile,
   },
-  { dependsOn: [spotInstance] },
+  { dependsOn: [instance] }
 );
 
 export const ready = wireguardReady.ready;
@@ -294,22 +319,8 @@ if (fqdn) {
       type: "CNAME",
       ttl: 60,
       zoneId: route53ZoneId,
-      records: [spotInstance.publicDns],
+      records: [instance.publicDns],
     },
-    // { dependsOn: [wireguardReady] },
+    { dependsOn: [wireguardReady] }
   );
 }
-
-export const tunnelConfigs = peers.map(
-  (peer) => pulumi.interpolate`[Interface]
-PrivateKey = … # priv key of ${peer.publicKey}
-Address = ${peer.allowedIPs}
-DNS = 1.1.1.1
-
-[Peer]
-PublicKey = ${publicKey}
-AllowedIPs = 0.0.0.0/0
-Endpoint = ${endpoint}
-PersistentKeepalive = 25
-`,
-);
