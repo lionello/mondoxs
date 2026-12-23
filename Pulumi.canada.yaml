@@ -6,11 +6,15 @@ config:
   mondoxs2:peers:
     - allowedIPs: "192.168.9.2/32"
       # presharedKey: optional
-      publicKey: 2+8sENBO/6Rqjz20I2z/o7LQst9SmldARVJLu4v5H3k= # lio-mbpm1
+      publicKey: vgl3tY/vVnV7IACOBJxHkrJmeo73uSBjhmkJvXWvFng= # lio-mbpm1
     - allowedIPs: "192.168.9.3/32"
       publicKey: R5WGMkQ0SEB46m6ub5nbSL2qHRV9/lVFnbbXGbnnMyw= # openwrt
     - allowedIPs: "192.168.9.4/32"
       publicKey: trem3gjWfJyQ+iXJaj+fSB1qbaOl+NIyx00/cD0SMns= # Christine (old Air)
+    - allowedIPs: "192.168.9.5/32"
+      publicKey: zLioVuX4bKNpzieLwPJvNa1TdoDIibG+tNFj2AJP2yw= # GL.inet
+    - allowedIPs: "192.168.9.6/32"
+      publicKey: mJFuEv6Hd/NJR03+A1QHaTYsN8Kcp63W2EGv6pXNDRM= # palm-sized-universe
   mondoxs2:privateKey: # pub = 6K9CvEOi1GPz8+aG3+TtV7LU6bkjMYFDb2VeTZ6NgSM=
     secure: AAABANm0jb2VIEfUfNy0d7EcVtJq7F+iQVL7vEKCVR2HGEiYo1BoZS+NZWrWgwqnzO4TejgofJMGmWiYVcP3hjaU4jE+AYTpYp7xfQ==
   # mondoxs2:sshCidrs:

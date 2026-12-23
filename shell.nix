@@ -10,6 +10,7 @@ mkShell {
     pulumi
     pulumiPackages.pulumi-nodejs
     # saml2aws
+    qrencode # QR codes for mobile clients (add-client.js)
     wireguard-tools
   ];
 }
