@@ -15,6 +15,8 @@ config:
       publicKey: zLioVuX4bKNpzieLwPJvNa1TdoDIibG+tNFj2AJP2yw= # GL.inet
     - allowedIPs: "192.168.9.6/32"
       publicKey: mJFuEv6Hd/NJR03+A1QHaTYsN8Kcp63W2EGv6pXNDRM= # palm-sized-universe
+    - allowedIPs: "192.168.9.7/32"
+      publicKey: 9uMfprb3Vl0OEGH+ZVAZwOC0w988mbnpi3QFJbvTfks= # iPhone lio
   mondoxs2:privateKey: # pub = 6K9CvEOi1GPz8+aG3+TtV7LU6bkjMYFDb2VeTZ6NgSM=
     secure: AAABANm0jb2VIEfUfNy0d7EcVtJq7F+iQVL7vEKCVR2HGEiYo1BoZS+NZWrWgwqnzO4TejgofJMGmWiYVcP3hjaU4jE+AYTpYp7xfQ==
   # mondoxs2:sshCidrs:
